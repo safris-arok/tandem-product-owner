@@ -28,6 +28,8 @@
   - Automatic re-plan/optimization when a teacher drops (alerting and manual edit only).
   - Payroll, timeclock, billing, and parent-facing enrollment changes.
   - Two-way write-back into the existing availability or enrollment systems.
+  - Direct API integration with the existing availability/enrollment apps (MVP uses spreadsheet upload).
+  - In-app availability entry forms for teachers (MVP collects availability via spreadsheet).
   - Front desk shift scheduling.
 
 ## 2) Desired Outcome
@@ -52,36 +54,120 @@
 - **Solution summary:**
   - Ingest teacher availability and student enrollment (level + timeslot), then generate an editable draft schedule that assigns instructors to lanes and timeslots while respecting ratios, lane rules, buffer policy, and role eligibility.
 - **Key user flow changes:**
-  1. **Teacher availability entry:** Teachers enter weekly recurring availability plus exceptions/blackout dates.
+  1. **Spreadsheet upload:** Admin uploads four sheets — availability, demand, role eligibility, and pairing preferences (see [Input Schemas](#input-schemas)). System validates and reports row-level errors before generation.
   2. **Admin configuration:**
      - **Planning horizon:** 4-week rolling plan (matches monthly enrollment), regenerated weekly.
      - **Freeze window:** current week + next week locked; edits require explicit override.
      - **Buffer policy:** default fill target of **85% of level capacity** (configurable 70–100%); scheduler will not exceed the cap without an explicit admin override.
-     - **Teacher–child consistency preference:** off / prefer / strongly prefer, set globally with per-student overrides.
-     - **Role eligibility matrix:** per staff member flags for instructor, lifeguard, deck supervisor, deck assistant.
+     - **Pairing preference strength:** global default (off / prefer / strongly prefer), overridden per pairing by the `pairing_preferences` sheet.
+     - **Role eligibility:** sourced from the `role_eligibility` sheet; admins can edit flags and `teachable_levels` in-app after import.
   3. **Generate draft:** Admin runs generation and receives a lane-by-timeslot grid with assignments plus an exceptions list.
   4. **Edit and publish:** Admin drag/drop reassigns; system re-validates rules live and blocks or warns on violations.
 - **Dependencies / assumptions:**
-  - Availability and enrollment data can be imported (file or API) from the existing apps.
+  - Availability and enrollment data can be exported from the existing apps into the defined spreadsheet formats (`.xlsx` or `.csv`).
   - Level capacity/ratio rules and lane allocation are configurable and seeded from the product context (Mini 6:1 or 3:1, Junior/Glider/Pro 4:1; lanes 1–6 half lanes for Mini/Junior, lanes 7–11 full lanes for Glider/Pro, lane 12 for adult+child).
-  - Every instructor is qualified to teach any level.
+  - While every instructor is trained to teach any level, the role eligibility sheet is authoritative and may restrict a given staff member to a subset of levels.
+  - `staff_id` and `student_id` are stable identifiers shared across all four sheets.
 - **Risks and mitigations:**
   - *Risk:* Insufficient staff for demand → *Mitigation:* clear, ranked exceptions list with the specific gap and suggested fixes.
   - *Risk:* Consistency preference blocks coverage → *Mitigation:* coverage always outranks consistency; consistency is a tiebreaker.
   - *Risk:* Import data quality issues → *Mitigation:* pre-generation validation report for missing levels, ages, or availability.
+  - *Risk:* Spreadsheet columns drift or get renamed by users → *Mitigation:* downloadable templates, header validation, and a clear row/column error report.
+  - *Risk:* Pairing preferences over-constrain a timeslot → *Mitigation:* preferences are ranked, soft by default, and reported when unmet.
+
+## Input Schemas
+
+All four sheets accept `.xlsx` or `.csv`. Header row is required and matched case-insensitively. Downloadable templates are provided in-app.
+
+### Sheet 1 — `staff_availability`
+
+One row per staff member per available window. Recurring weekly by default; blackout rows override.
+
+| Column | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `staff_id` | string | Yes | Stable unique ID; joins to all other sheets |
+| `staff_name` | string | Yes | Display only |
+| `day_of_week` | enum | Yes | `Mon`–`Sun` |
+| `start_time` | time | Yes | 24h `HH:MM`, local |
+| `end_time` | time | Yes | Must be after `start_time` |
+| `effective_start_date` | date | No | `YYYY-MM-DD`; defaults to horizon start |
+| `effective_end_date` | date | No | Blank = ongoing |
+| `availability_type` | enum | No | `available` (default) or `blackout` |
+| `max_hours_per_week` | number | No | Caps total assigned hours |
+| `notes` | string | No | Free text |
+
+### Sheet 2 — `student_demand`
+
+One row per enrolled student per requested class slot.
+
+| Column | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `student_id` | string | Yes | Stable unique ID |
+| `student_name` | string | Yes | Display only |
+| `date_of_birth` | date | Yes | Drives age-band validation for Mini/Junior |
+| `level` | enum | Yes | `Mini 1–4`, `Junior 1–3`, `Glider 1–3`, `Pro 1–2` |
+| `day_of_week` | enum | Yes | `Mon`–`Sun` |
+| `start_time` | time | Yes | 30-min class start |
+| `enrollment_start_date` | date | Yes | Monthly enrollment start |
+| `enrollment_end_date` | date | No | Blank = ongoing |
+| `adult_participation` | boolean | No | Required `TRUE` for Mini 1–2 |
+| `priority` | enum | No | `standard` (default) or `makeup` |
+| `notes` | string | No | e.g. special assistance flag |
+
+### Sheet 3 — `role_eligibility`
+
+One row per staff member. Boolean role flags plus the levels they are cleared to teach.
+
+| Column | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `staff_id` | string | Yes | Joins to `staff_availability` |
+| `staff_name` | string | Yes | Display only |
+| `eligible_teacher` | boolean | Yes | `TRUE`/`FALSE` |
+| `eligible_lifeguard` | boolean | Yes | Certification-gated |
+| `eligible_deck_supervisor` | boolean | Yes | |
+| `eligible_deck_assistant` | boolean | Yes | |
+| `eligible_front_desk` | boolean | Yes | |
+| `teachable_levels` | list | Conditional | Required when `eligible_teacher = TRUE`. Pipe-delimited, e.g. `Mini 1\|Mini 2\|Junior 1`. Use `ALL` for full clearance |
+| `certification_expiry` | date | No | Lifeguard cert expiry; expired = ineligible on that date |
+| `role_priority` | string | No | Preferred role ordering, e.g. `teacher\|deck_assistant` |
+| `notes` | string | No | |
+
+### Sheet 4 — `pairing_preferences`
+
+One row per teacher–student pairing preference. Drives continuity, especially for Mini/Junior.
+
+| Column | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `student_id` | string | Yes | Joins to `student_demand` |
+| `staff_id` | string | Yes | Joins to `role_eligibility` |
+| `preference_type` | enum | Yes | `preferred`, `strongly_preferred`, or `avoid` |
+| `rank` | number | No | `1` = first choice; used when multiple `preferred` rows exist |
+| `start_date` | date | No | Defaults to horizon start |
+| `end_date` | date | No | Blank = ongoing; supports "same teacher for N months" |
+| `reason` | string | No | e.g. `anxious swimmer`, `special assistance` |
+
+**Preference resolution rules:**
+- `avoid` is a **hard** constraint — the scheduler will never make that assignment.
+- `strongly_preferred` is honored unless it would leave an enrolled class unstaffed or break a ratio/lane/certification rule.
+- `preferred` is a tiebreaker only, applied in `rank` order.
+- Coverage always outranks preference; every unmet `strongly_preferred` pairing is surfaced in the exceptions panel with its `reason`.
 
 ## 4) Acceptance Criteria (Definition of Done)
 
 - **Functional criteria:**
-  - **AC1 — Availability intake:** Given a teacher logs in, when they submit weekly availability and blackout dates, then it is saved and visible to admins as an input to generation.
-  - **AC2 — Demand intake:** Given student enrollment data with level and requested timeslot, when it is imported, then the system reports total demand per level per timeslot and flags any unparseable records.
+  - **AC1 — Availability intake:** Given an admin uploads a `staff_availability` sheet matching the defined schema, when the file is processed, then all valid rows are imported and every invalid row is reported with its row number, column, and reason.
+  - **AC2 — Demand intake:** Given a `student_demand` sheet, when it is imported, then the system reports total demand per level per timeslot and flags unparseable rows, unknown levels, and age/level mismatches.
+  - **AC2b — Eligibility and preference intake:** Given `role_eligibility` and `pairing_preferences` sheets, when they are imported, then role flags, `teachable_levels`, and pairing rules are stored, and any `staff_id`/`student_id` that does not join to the other sheets is reported as an error.
+  - **AC2c — Templates:** Given an admin needs to prepare data, when they open the import screen, then they can download a blank template for each of the four sheets with correct headers.
   - **AC3 — Draft generation:** Given availability and demand, when the admin clicks Generate, then the system produces a 4-week draft assigning instructor + lane + timeslot for every class that has enrolled students, or lists it as an exception with a reason.
   - **AC4 — Ratio and lane compliance:** Given generated assignments, when validation runs, then no class exceeds its level's student-to-teacher ratio and no class is placed in an ineligible lane type.
   - **AC5 — Buffer policy:** Given a configured fill target, when the draft is generated, then classes are filled to at most the configured cap unless the admin explicitly overrides, and each override is recorded.
-  - **AC6 — Role eligibility:** Given the role eligibility matrix, when the draft is generated, then each operating timeslot has at least one eligible lifeguard, one deck supervisor, and one deck assistant assigned, or an explicit uncovered-role alert.
-  - **AC7 — Consistency preference:** Given consistency is set to prefer/strongly prefer for a student, when multiple valid instructors exist, then the scheduler assigns the prior instructor where coverage is not reduced.
+  - **AC6 — Role eligibility:** Given the `role_eligibility` sheet, when the draft is generated, then each operating timeslot has at least one eligible lifeguard, one deck supervisor, and one deck assistant assigned, or an explicit uncovered-role alert; staff are never assigned a role they are not flagged eligible for, and lifeguards with an expired `certification_expiry` are treated as ineligible.
+  - **AC6b — Teachable levels:** Given a staff member's `teachable_levels`, when the scheduler assigns a class, then the instructor is cleared for that class's level or the class is listed as an exception.
+  - **AC7 — Pairing preferences:** Given `pairing_preferences` rows, when the draft is generated, then `avoid` pairings are never assigned, `strongly_preferred` pairings are honored unless doing so would leave a class unstaffed or break a ratio/lane/certification rule, `preferred` pairings are applied as tiebreakers in `rank` order, and every unmet `strongly_preferred` pairing appears in the exceptions panel.
+  - **AC7b — Continuity over time:** Given a pairing preference with a `start_date`/`end_date` range, when schedules are generated across that range, then the same instructor is retained for that student in each week where coverage allows.
   - **AC8 — Admin editability:** Given a generated draft, when an admin reassigns an instructor, moves a class, or changes a lane, then the change is saved and rules are re-validated immediately with clear warnings on violations.
-  - **AC9 — Exceptions view:** Given generation completes, when the admin opens the exceptions panel, then unstaffed classes, uncovered roles, and ratio/lane conflicts are listed and grouped by timeslot.
+  - **AC9 — Exceptions view:** Given generation completes, when the admin opens the exceptions panel, then unstaffed classes, uncovered roles, ratio/lane conflicts, and unmet `strongly_preferred` pairings are listed and grouped by timeslot.
   - **AC10 — Publish:** Given an approved draft, when the admin publishes, then the schedule is versioned and instructors can view their own assignments.
 - **Non-functional criteria:**
   - **Performance:** Draft generation for a 4-week horizon across 12 lanes completes in ≤ 60 seconds.
@@ -98,7 +184,7 @@
 ## 5) Open Questions
 
 - **Q1:** Who is the named admin owner/decision-maker for scheduling rules?
-- **Q2:** Can we integrate via API with the existing availability and enrollment apps, or is CSV import acceptable for MVP?
+- **Q2:** ~~Integration method~~ **Resolved:** MVP uses spreadsheet upload (`.xlsx`/`.csv`) for all four inputs. API integration deferred to a later phase.
 - **Q3:** What is today's baseline for admin hours per scheduling cycle and count of unstaffed classes?
 - **Q4:** Is deck supervisor/deck assistant coverage required per timeslot or per class block?
 - **Q5:** Should the second lifeguard ("mostly two") be a hard requirement above a certain number of active lanes?
@@ -118,7 +204,6 @@
 
 Missing items:
 1. Named stakeholder owner (Q1)
-2. Integration method for availability/enrollment data (Q2)
-3. Baseline metric values (Q3)
-4. Role coverage granularity decision (Q4, Q5)
-5. Target MVP date / pilot window (Q6)
+2. Baseline metric values (Q3)
+3. Role coverage granularity decision (Q4, Q5)
+4. Target MVP date / pilot window (Q6)
